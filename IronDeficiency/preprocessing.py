@@ -15,11 +15,11 @@ from utilities import rename_columns, high_corr_checker, process_workbook
 
 
 # read xlsx file
-data = pd.read_excel('./Data/Original_Data/A&M_dataset.xlsx')
+data = pd.read_excel('Data/Original_Data/A&M_dataset.xlsx')
 # wm_data = pd.read_excel('./Data/Original_Data/UT_WM_Integrity_Metrics_Females.xlsx')
-wm_data = pd.read_csv('./Data/Original_Data/FA_female_v2.csv')
-questionnaires_dict = pd.read_excel('./Data/Original_Data/A&M_dataset_DICTIONARY.xlsx', sheet_name='Dataset_Dictionary')
-questionnaires_totals = pd.read_excel('./Data/Original_Data/A&M_dataset_DICTIONARY.xlsx', sheet_name='Scores')
+wm_data = pd.read_csv('Data/Original_Data/FA_female_v2.csv')
+questionnaires_dict = pd.read_excel('Data/Original_Data/A&M_dataset_DICTIONARY.xlsx', sheet_name='Dataset_Dictionary')
+questionnaires_totals = pd.read_excel('Data/Original_Data/A&M_dataset_DICTIONARY.xlsx', sheet_name='Scores')
 
 # define the inclusion and exclusion criteria
 choice = "else"
@@ -79,7 +79,8 @@ data = data.replace(-999.0, np.nan)
 data = data.replace(-9999.0, np.nan)
 
 # extract variables of interest
-highlighted_cells, reverse_cols, median_cols = process_workbook('./Data/Original_Data/A&M_dataset_DICTIONARY.xlsx')
+highlighted_cells, reverse_cols, median_cols = process_workbook(
+    'Data/Original_Data/A&M_dataset_DICTIONARY.xlsx')
 
 # store the highlighted variables as variables of interest
 variables_of_interest = [cell.value for cell in highlighted_cells]

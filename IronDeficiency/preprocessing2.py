@@ -1,8 +1,4 @@
-import pandas as pd
-import numpy as np
-import semopy as sem
-from semopy import Model, calc_stats, semplot
-from preprocessing import QSM_female, QSM_male, brain_volume_female, brain_volume_male
+from IronDeficiency.preprocessing import QSM_female, QSM_male, brain_volume_female, brain_volume_male
 
 # calculate the mean QSM values across the left and right hemispheres
 QSM_list = [QSM_male, QSM_female]

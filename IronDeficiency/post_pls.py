@@ -15,7 +15,7 @@ result_dir = os.path.abspath('C:/Users/zuire/OneDrive/桌面/胡勉之/Texas A&M
 sys.path.append(result_dir)
 
 # read original data
-data = pd.read_csv('./Data/cleaned_data.csv')
+data = pd.read_csv('Data/cleaned_data.csv')
 
 print(pearsonr(data['Ferritin_ngperml_residual'], data['Hemoccue_Hb_residual']))
 
