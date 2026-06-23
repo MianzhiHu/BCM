@@ -7,6 +7,7 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import shap
+from statsmodels.stats.multitest import multipletests
 from sklearn.base import clone
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestRegressor
@@ -18,26 +19,181 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.tree import export_text, plot_tree
 
 
+def build_participant_trajectory_strata(model_data, groups):
+    """Group participants with identical chronological visit patterns."""
+    trajectory_strata = {}
+    sort_columns = ['Date_year', 'Date_month', 'Date_day']
+
+    for participant_code in groups.drop_duplicates():
+        participant_rows = model_data.loc[groups == participant_code].sort_values(
+            sort_columns,
+            kind='stable',
+        )
+        visit_pattern = tuple(
+            'Missing' if pd.isna(value) else str(value)
+            for value in participant_rows['Visit']
+        )
+        trajectory_strata.setdefault(visit_pattern, []).append(
+            {
+                'Code': participant_code,
+                'row_index': participant_rows.index.to_numpy(),
+            }
+        )
+
+    stratum_rows = []
+    for stratum_number, (visit_pattern, trajectories) in enumerate(trajectory_strata.items(), start=1):
+        stratum_rows.append(
+            {
+                'stratum': stratum_number,
+                'visit_pattern': ' -> '.join(visit_pattern),
+                'n_visits_per_participant': len(visit_pattern),
+                'n_participants': len(trajectories),
+                'permutable': len(trajectories) > 1,
+            }
+        )
+
+    return list(trajectory_strata.values()), pd.DataFrame(stratum_rows)
+
+
+def run_null_permutation(
+    null_number,
+    x,
+    y,
+    groups,
+    cv_splits,
+    model_template,
+    trajectory_strata,
+    n_repeats,
+    base_random_state,
+):
+    """Fit and score one participant-trajectory null permutation."""
+    rng = np.random.default_rng(base_random_state + null_number * 10000)
+    y_null = pd.DataFrame(index=y.index, columns=y.columns, dtype=float)
+
+    for trajectories in trajectory_strata:
+        donor_order = rng.permutation(len(trajectories))
+        for recipient_number, donor_number in enumerate(donor_order):
+            recipient_index = trajectories[recipient_number]['row_index']
+            donor_index = trajectories[donor_number]['row_index']
+            y_null.loc[recipient_index, y.columns] = y.loc[donor_index, y.columns].to_numpy()
+
+    if y_null.isna().any().any():
+        raise ValueError(f'Null permutation {null_number} left missing outcome assignments.')
+
+    null_rows = []
+    for fold_number, (train_index, test_index) in enumerate(cv_splits, start=1):
+        x_train = x.iloc[train_index]
+        x_test = x.iloc[test_index]
+        y_train_null = y_null.iloc[train_index]
+        y_test_null = y_null.iloc[test_index]
+
+        y_null_scaler = StandardScaler()
+        y_train_null_z = pd.DataFrame(
+            y_null_scaler.fit_transform(y_train_null),
+            columns=y.columns,
+            index=y_train_null.index,
+        )
+        y_test_null_z = pd.DataFrame(
+            y_null_scaler.transform(y_test_null),
+            columns=y.columns,
+            index=y_test_null.index,
+        )
+
+        train_visit_counts = groups.iloc[train_index].value_counts()
+        train_weights = groups.iloc[train_index].map(lambda code: 1 / train_visit_counts[code])
+        train_weights = train_weights / train_weights.mean()
+
+        validation_visit_counts = groups.iloc[test_index].value_counts()
+        validation_weights = groups.iloc[test_index].map(lambda code: 1 / validation_visit_counts[code])
+        validation_weights = validation_weights / validation_weights.mean()
+
+        # Outer null permutations run in parallel, so each forest stays single-threaded to prevent nested-process oversubscription.
+        null_model = clone(model_template)
+        null_model.set_params(random_forest__n_jobs=1, random_forest__oob_score=False)
+        null_model.fit(x_train, y_train_null_z, random_forest__sample_weight=train_weights)
+
+        null_predictions_z = pd.DataFrame(
+            null_model.predict(x_test),
+            columns=y.columns,
+            index=y_test_null.index,
+        )
+        null_baseline_r2_weighted = r2_score(
+            y_test_null_z,
+            null_predictions_z,
+            sample_weight=validation_weights,
+            multioutput='uniform_average',
+        )
+
+        for feature_number, feature_name in enumerate(x.columns):
+            for repeat_number in range(1, n_repeats + 1):
+                x_test_permuted = x_test.copy()
+                seed = (
+                    base_random_state
+                    + null_number * 1000000
+                    + fold_number * 10000
+                    + feature_number * 100
+                    + repeat_number
+                )
+                x_test_permuted[feature_name] = (
+                    x_test_permuted[feature_name]
+                    .sample(frac=1, random_state=seed)
+                    .to_numpy()
+                )
+                null_permuted_predictions_z = pd.DataFrame(
+                    null_model.predict(x_test_permuted),
+                    columns=y.columns,
+                    index=y_test_null.index,
+                )
+                null_permuted_r2_weighted = r2_score(
+                    y_test_null_z,
+                    null_permuted_predictions_z,
+                    sample_weight=validation_weights,
+                    multioutput='uniform_average',
+                )
+                null_rows.append(
+                    {
+                        'null_permutation': null_number,
+                        'fold': fold_number,
+                        'repeat': repeat_number,
+                        'feature': feature_name,
+                        'null_baseline_r2_weighted': null_baseline_r2_weighted,
+                        'null_permuted_r2_weighted': null_permuted_r2_weighted,
+                        'null_importance_r2_drop': (
+                            null_baseline_r2_weighted - null_permuted_r2_weighted
+                        ),
+                    }
+                )
+
+    return pd.DataFrame(null_rows)
+
+
 # ======================================================================================================================
 # Prepare the environment
 # ======================================================================================================================
 os.chdir(r'C:\Users\zuire\PycharmProjects\BCM\ADHD')
 
-data_path = Path('Data') / 'PS_Accelerom_Rudolf.xlsx'
+data_path = Path('Data') / 'PS_Accelerom_Rudolf2.xlsx'
 output_dir = Path('outputs_vand_nosurvey')
 random_state = 42
 n_folds = 5
-n_permutation_repeats = 10
-n_null_permutations = 100
-n_null_permutation_repeats = 1
+n_permutation_repeats = 20
+n_null_permutations = 1000
+n_null_permutation_repeats = n_permutation_repeats
+n_null_jobs = -1
+null_parallel_backend = 'loky'
 shap_sample_size = 1000
+covid_period_years = {2020, 2021, 2022}
+covid_period_categories = ['COVID (2020-2022)', 'Post-COVID (2023+)']
+
+# partial_dependence_features = [
+#     'TANNER_SELF_GenitalBreast',
+#     'Age',
+#     'Sex',
+#     'Date_month',
+# ]
 
 partial_dependence_features = [
-    'TANNER_SELF_GenitalBreast',
-    'Age',
-    'TANNER_SELF_PubicHair',
-    'Sex',
-    'Date_month'
+    'MPH_exp_Visit_dailyAvg_PMP'
 ]
 
 # partial_dependence_features = [
@@ -53,41 +209,47 @@ partial_dependence_features = [
 #     'MPH_exp_runTotal_dailyAvg_PMP',
 #     'MPH_exp_cumulative_dailyAvg_PMP',
 # ]
-partial_dependence_grid_points = 10
+partial_dependence_grid_points = 12
 
+# accelerometry_out = [
+#     '__in_MVPA_weighted_mean',
+#     'Vector_Magnitude_CPM_weighted_me',
+#     'Steps_Per_Minute_weighted_averag',
+#     'Axis_1_CPM_weighted_average',
+#     'Axis_2_CPM_weighted_average',
+#     'Axis_3_CPM_weighted_average',
+# ]
 
-accelerometry_out = [
-    '__in_MVPA_weighted_mean',
-    'Vector_Magnitude_CPM_weighted_me',
-    'Steps_Per_Minute_weighted_averag',
-    'Axis_1_CPM_weighted_average',
-    'Axis_2_CPM_weighted_average',
-    'Axis_3_CPM_weighted_average',
-]
+accelerometry_out = ['Actigraph_PCTinMVPA_WTAvg', 'Actigraph_VectorMag_CPM_WTAvg', 'Actigraph_StepsPerMin_WTAvg',
+                     'Actigraph_Axis1_CPM_WTAvg', 'Actigraph_Axis2_CPM_WTAvg', 'Actigraph_Axis3_CPM_WTAvg']
 
-main_pred = ['VAND_avgHyperactImpul_Score',
-             'VAND_avgInattention_Score',
-             'VAND_avgODD_Score',
-             'VAND_avgCD_Score',
-             'VAND_avgInternalizing_Score',
-             'VAND_avgPerformance_Score']
-#
 # main_pred = ['VAND_avgHyperactImpul_Score',
 #              'VAND_avgInattention_Score',
-#              'VAND_avgInternalizing_Score']
+#              'VAND_avgODD_Score',
+#              'VAND_avgCD_Score',
+#              'VAND_avgInternalizing_Score',
+#              'VAND_avgPerformance_Score']
+#
+main_pred = ['VAND_avgHyperactImpul_Score',
+             'VAND_avgInattention_Score',
+             'VAND_avgInternalizing_Score']
 
 
-survey_pred = ['SCARED_C_GAD_Score', 'SCARED_C_PanicD_Score', 'SCARED_C_SocialPhob_Score', 'SCARED_C_SchoolPhob_Score',
-               'SCARED_C_SeparationAnx_Score', 'CBCL_internal_T_SCORE', 'CBCL_external_T_SCORE']
+# survey_pred = ['SCARED_C_GAD_Score', 'SCARED_C_PanicD_Score', 'SCARED_C_SocialPhob_Score', 'SCARED_C_SchoolPhob_Score',
+#                'SCARED_C_SeparationAnx_Score', 'CBCL_internal_T_SCORE', 'CBCL_external_T_SCORE']
+survey_pred = ['SCARED_C_Total_Score', 'CESD_C_Score']
 
-other_pred = ['Visit', 'Group_PS', 'Sex', 'Age', 'Race_Ethnicity', 'Days_since_taken_stim',
-              'TANNER_SELF_PubicHair', 'TANNER_SELF_GenitalBreast', 'VITALS_Height', 'VITALS_Weight', 'VITALS_WAZ',
-              'VITALS_BMIZ', 'VITALS_HAZ', 'Days_since_last_Visit', 'MPH_exp_Visit_dailyAvg_PMP',
-              'Days_since_last_InPerson', 'MPH_exp_runTotal_dailyAvg_PMP', 'Days_since_V0',
-              'MPH_exp_cumulative_dailyAvg_PMP', 'Date_year', 'Date_month', 'Date_day', 'Date_dayofweek']
 
-x_cols = main_pred + survey_pred + other_pred
-y_cols = accelerometry_out
+# other_pred = ['Visit', 'Group_PS', 'Sex', 'Age', 'Race_Ethnicity', 'Days_since_taken_stim',
+#               'TANNER_SELF_PubicHair', 'TANNER_SELF_GenitalBreast', 'VITALS_Height', 'VITALS_Weight', 'VITALS_WAZ',
+#               'VITALS_BMIZ', 'VITALS_HAZ', 'Days_since_last_Visit', 'MPH_exp_Visit_dailyAvg_PMP',
+#               'Days_since_last_InPerson', 'MPH_exp_runTotal_dailyAvg_PMP', 'Days_since_V0',
+#               'MPH_exp_cumulative_dailyAvg_PMP', 'Date_year', 'Date_month', 'Date_day', 'Date_dayofweek']
+other_pred = ['Sex', 'Age', 'Race_Ethnicity', 'TANNER_SELF_GenitalBreast', 'PSES_house_income', 'VITALS_WAZ',
+              'VITALS_HAZ', 'MPH_exp_Visit_dailyAvg_PMP', 'COVID_period', 'Date_month', 'Date_dayofweek']
+
+x_cols =  accelerometry_out + other_pred
+y_cols = main_pred
 # x_cols = other_pred + accelerometry_out
 # y_cols = main_pred
 
@@ -114,6 +276,10 @@ for column in date_columns:
     model_data[f'{column}_day'] = model_data[column].dt.day
     model_data[f'{column}_dayofweek'] = model_data[column].dt.dayofweek
 
+model_data['COVID_period'] = pd.Categorical(np.where(model_data['Date_year'].isin(covid_period_years),
+                                                     covid_period_categories[0], covid_period_categories[1]),
+                                            categories=covid_period_categories)
+
 model_data = model_data.drop(columns=date_columns)
 print(f'   Data shape after date conversion: {model_data.shape}')
 
@@ -126,10 +292,13 @@ print(f'   Target matrix shape:    {y.shape}')
 print(f'   Visits per participant: min={groups.value_counts().min()}, max={groups.value_counts().max()}')
 
 # Identify predictor types
-categorical_columns = ['Group_PS', 'Sex', 'Race_Ethnicity']
+categorical_columns = ['Sex', 'Race_Ethnicity', 'Date_month', 'COVID_period']
 x = x.copy()
 for column in categorical_columns:
-    x[column] = x[column].astype('string').astype('category')
+    if column.endswith('_month'):
+        x[column] = pd.Categorical(x[column], categories=range(1, 13), ordered=True)
+    else:
+        x[column] = x[column].astype('string').astype('category')
 
 numeric_columns = [column for column in x.columns if column not in categorical_columns]
 print(f'   Numeric predictors:     {len(numeric_columns)}')
@@ -166,12 +335,13 @@ print('   Pipeline ready.')
 
 print(f'\n Running {n_folds}-fold cross-validation by participant Code...')
 cv = GroupKFold(n_splits=n_folds)
+cv_splits = list(cv.split(x, y, groups=groups))
 cv_metric_rows = []
 cv_validation_prediction_tables = []
 cv_oob_prediction_tables = []
 cv_permutation_importance_rows = []
 
-for fold_number, (train_index, test_index) in enumerate(cv.split(x, y, groups=groups), start=1):
+for fold_number, (train_index, test_index) in enumerate(cv_splits, start=1):
     x_train = x.iloc[train_index]
     x_test = x.iloc[test_index]
     y_train = y.iloc[train_index]
@@ -367,111 +537,48 @@ print(cv_permutation_importance_summary.head(20).to_string(index=False))
 # Empirical p-values for permutation importance
 print(f'\n Running {n_null_permutations} null permutations for empirical p-values...')
 print('   This is slower because each null permutation refits the cross-validation models.')
-print('   Null outcomes are visit-level participant blocks permuted once across the whole dataset.')
-cv_permutation_importance_null_rows = []
-participant_codes = groups.drop_duplicates()
+print('   Complete multivariate outcome trajectories are permuted within exact visit-pattern strata.')
+print(f'   Null feature-shuffle repeats: {n_null_permutation_repeats}')
+print(f'   Parallel jobs: {n_null_jobs}; backend: {null_parallel_backend}')
 
-for null_number in range(1, n_null_permutations + 1):
-    print(f'   Null permutation {null_number} of {n_null_permutations}')
+trajectory_strata, null_visit_strata_summary = build_participant_trajectory_strata(model_data, groups)
+singleton_strata = null_visit_strata_summary.loc[
+    ~null_visit_strata_summary['permutable'],
+    'n_participants',
+].sum()
+print(f'   Visit-pattern strata: {len(trajectory_strata)}')
+print(f'   Participants in singleton strata (not permutable): {singleton_strata}')
 
-    permuted_participant_codes = participant_codes.sample(
-        frac=1,
-        random_state=random_state + null_number * 10000,
+null_tables = joblib.Parallel(
+    n_jobs=n_null_jobs,
+    backend=null_parallel_backend,
+    verbose=10,
+)(
+    joblib.delayed(run_null_permutation)(
+        null_number=null_number,
+        x=x,
+        y=y,
+        groups=groups,
+        cv_splits=cv_splits,
+        model_template=model,
+        trajectory_strata=trajectory_strata,
+        n_repeats=n_null_permutation_repeats,
+        base_random_state=random_state,
     )
-    y_null = pd.DataFrame(index=y.index, columns=y.columns, dtype=float)
-    for participant_number, (recipient_code, donor_code) in enumerate(zip(participant_codes, permuted_participant_codes)):
-        recipient_index = groups[groups == recipient_code].index
-        donor_block = y.loc[groups == donor_code, y.columns]
-        donor_block = donor_block.sample(
-            n=len(recipient_index),
-            replace=len(donor_block) < len(recipient_index),
-            random_state=random_state + null_number * 10000 + participant_number,
-        )
-        y_null.loc[recipient_index, y.columns] = donor_block.to_numpy()
-
-    for fold_number, (train_index, test_index) in enumerate(cv.split(x, y, groups=groups), start=1):
-        x_train = x.iloc[train_index]
-        x_test = x.iloc[test_index]
-        y_train_null = y_null.iloc[train_index]
-        y_test_null = y_null.iloc[test_index]
-
-        y_null_scaler = StandardScaler()
-        y_train_null_z = pd.DataFrame(
-            y_null_scaler.fit_transform(y_train_null),
-            columns=y.columns,
-            index=y_train_null.index,
-        )
-        y_test_null_z = pd.DataFrame(
-            y_null_scaler.transform(y_test_null),
-            columns=y.columns,
-            index=y_test_null.index,
-        )
-
-        train_visit_counts = groups.iloc[train_index].value_counts()
-        train_weights = groups.iloc[train_index].map(lambda code: 1 / train_visit_counts[code])
-        train_weights = train_weights / train_weights.mean()
-
-        validation_visit_counts = groups.iloc[test_index].value_counts()
-        validation_weights = groups.iloc[test_index].map(lambda code: 1 / validation_visit_counts[code])
-        validation_weights = validation_weights / validation_weights.mean()
-
-        null_model = clone(model)
-        null_model.fit(x_train, y_train_null_z, random_forest__sample_weight=train_weights)
-
-        null_predictions_z = null_model.predict(x_test)
-        null_predictions_z = pd.DataFrame(null_predictions_z, columns=y.columns, index=y_test_null.index)
-        null_baseline_r2_weighted = r2_score(
-            y_test_null_z,
-            null_predictions_z,
-            sample_weight=validation_weights,
-            multioutput='uniform_average',
-        )
-
-        for feature_number, feature_name in enumerate(x.columns):
-            for repeat_number in range(1, n_null_permutation_repeats + 1):
-                x_test_permuted = x_test.copy()
-                seed = (
-                    random_state
-                    + null_number * 1000000
-                    + fold_number * 10000
-                    + feature_number * 100
-                    + repeat_number
-                )
-                x_test_permuted[feature_name] = (
-                    x_test_permuted[feature_name]
-                    .sample(frac=1, random_state=seed)
-                    .to_numpy()
-                )
-                null_permuted_predictions_z = null_model.predict(x_test_permuted)
-                null_permuted_predictions_z = pd.DataFrame(
-                    null_permuted_predictions_z,
-                    columns=y.columns,
-                    index=y_test_null.index,
-                )
-                null_permuted_r2_weighted = r2_score(
-                    y_test_null_z,
-                    null_permuted_predictions_z,
-                    sample_weight=validation_weights,
-                    multioutput='uniform_average',
-                )
-                cv_permutation_importance_null_rows.append(
-                    {
-                        'null_permutation': null_number,
-                        'fold': fold_number,
-                        'repeat': repeat_number,
-                        'feature': feature_name,
-                        'null_baseline_r2_weighted': null_baseline_r2_weighted,
-                        'null_permuted_r2_weighted': null_permuted_r2_weighted,
-                        'null_importance_r2_drop': null_baseline_r2_weighted - null_permuted_r2_weighted,
-                    }
-                )
-
-cv_permutation_importance_null = pd.DataFrame(cv_permutation_importance_null_rows)
+    for null_number in range(1, n_null_permutations + 1)
+)
+cv_permutation_importance_null = pd.concat(null_tables, ignore_index=True)
 cv_permutation_importance_null_summary = (
     cv_permutation_importance_null
     .groupby(['null_permutation', 'feature'], as_index=False)
     .agg(null_importance_r2_drop_mean=('null_importance_r2_drop', 'mean'))
 )
+cv_permutation_importance_null_max = (
+    cv_permutation_importance_null_summary
+    .groupby('null_permutation', as_index=False)
+    .agg(null_max_importance_r2_drop=('null_importance_r2_drop_mean', 'max'))
+)
+null_max_importances = cv_permutation_importance_null_max['null_max_importance_r2_drop']
 
 empirical_p_value_rows = []
 for _, observed_row in cv_permutation_importance_summary.iterrows():
@@ -482,6 +589,9 @@ for _, observed_row in cv_permutation_importance_summary.iterrows():
         'null_importance_r2_drop_mean',
     ]
     p_value = ((null_importances >= observed_importance).sum() + 1) / (len(null_importances) + 1)
+    max_t_p_value = (
+        (null_max_importances >= observed_importance).sum() + 1
+    ) / (len(null_max_importances) + 1)
     empirical_p_value_rows.append(
         {
             'feature': feature_name,
@@ -490,13 +600,22 @@ for _, observed_row in cv_permutation_importance_summary.iterrows():
             'null_importance_r2_drop_mean': null_importances.mean(),
             'null_importance_r2_drop_sd': null_importances.std(),
             'empirical_p_value': p_value,
+            'empirical_p_value_fwer_max_t': max_t_p_value,
             'n_null_permutations': len(null_importances),
         }
     )
 
+cv_permutation_importance_with_p_values = pd.DataFrame(empirical_p_value_rows)
+cv_permutation_importance_with_p_values['empirical_p_value_fdr_bh'] = multipletests(
+    cv_permutation_importance_with_p_values['empirical_p_value'],
+    alpha=0.05,
+    method='fdr_bh')[1]
 cv_permutation_importance_with_p_values = (
-    pd.DataFrame(empirical_p_value_rows)
-    .sort_values(['empirical_p_value', 'importance_r2_drop_mean'], ascending=[True, False])
+    cv_permutation_importance_with_p_values
+    .sort_values(
+        ['empirical_p_value_fwer_max_t', 'empirical_p_value_fdr_bh', 'importance_r2_drop_mean'],
+        ascending=[True, True, False],
+    )
 )
 
 print('\n Cross-validation permutation importance with empirical p-values...')
@@ -752,7 +871,11 @@ for feature_name in partial_dependence_features:
         grid_values = [value for value in x[feature_name].cat.categories if pd.notna(value)]
     else:
         observed_values = np.sort(x[feature_name].dropna().unique())
-        if len(observed_values) <= partial_dependence_grid_points:
+        if feature_name.endswith('_month'):
+            # Calendar month is discrete. Quantiles create impossible fractional
+            # months and can skip over important tree thresholds (for example 3.5).
+            grid_values = observed_values
+        elif len(observed_values) <= partial_dependence_grid_points:
             grid_values = observed_values
         else:
             grid_values = np.unique(
@@ -883,6 +1006,14 @@ cv_permutation_importance.to_csv(output_dir / 'random_forest_cv_permutation_impo
 cv_permutation_importance_summary.to_csv(output_dir / 'random_forest_cv_permutation_importance_summary.csv', index=False)
 cv_permutation_importance_null.to_csv(output_dir / 'random_forest_cv_permutation_importance_null_distribution.csv', index=False)
 cv_permutation_importance_null_summary.to_csv(output_dir / 'random_forest_cv_permutation_importance_null_summary.csv', index=False)
+cv_permutation_importance_null_max.to_csv(
+    output_dir / 'random_forest_cv_permutation_importance_null_max_distribution.csv',
+    index=False,
+)
+null_visit_strata_summary.to_csv(
+    output_dir / 'random_forest_null_permutation_visit_strata.csv',
+    index=False,
+)
 cv_permutation_importance_with_p_values.to_csv(output_dir / 'random_forest_cv_permutation_importance_p_values.csv', index=False)
 shap_feature_importance.to_csv(output_dir / 'random_forest_shap_feature_importance_transformed.csv', index=False)
 shap_predictor_importance.to_csv(output_dir / 'random_forest_shap_feature_importance_by_predictor.csv', index=False)
