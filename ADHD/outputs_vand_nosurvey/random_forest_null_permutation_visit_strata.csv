@@ -1,0 +1,10 @@
+stratum,visit_pattern,n_visits_per_participant,n_participants,permutable
+1,6.0 -> 12.0,2,16,True
+2,6.0,1,4,True
+3,0.0 -> 6.0 -> 12.0,3,110,True
+4,0.0,1,34,True
+5,0.0 -> 12.0,2,22,True
+6,0.0 -> 6.0,2,30,True
+7,9.5 -> 12.0,2,1,False
+8,12.0,1,4,True
+9,0.0 -> 7.5 -> 12.0,3,1,False
