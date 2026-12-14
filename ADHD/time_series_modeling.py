@@ -38,6 +38,7 @@ data.loc[usable, pcs] = transformed
 hours = data.copy()
 hours["time"] = hours["Date"] + pd.to_timedelta(hours["Clock_hour"], unit="h")
 hours["wake_hour"] = hours["time_since_awake"].round()
+hours['%BoutsTime'] *= 100
 hours["%Light"] *= 100
 hours["%Sedentary"] *= 100
 hours["%Moderate"] *= 100
@@ -58,12 +59,13 @@ for col in lag_columns:
     hours[f"{col}_lag24"] = recordings[col].shift(24)
 
 # Remove incomplete observations
-dep_var = "%Steps"
+activity_columns = ["%BoutsTime", "%BoutsCount", "%VM", "%Steps", "%Sedentary", "%Light", "%Moderate",
+                    "%Vigorous"]
+dep_var = "%Sedentary"
 med_var = "event_MPH_eq"
 
 ind_var_list = [dep_var, f"{dep_var}_lag1", f"{dep_var}_lag24"]
-med_var_list = [med_var, f"{med_var}_lag1", f"{med_var}_lag2"]
-med_var_lag_list = [f"{med_var}_lag1", f"{med_var}_lag2"]
+med_var_list = [f"{med_var}_lag1", f"{med_var}_lag2"]
 wear_var_list = ["N_Epoch", "N_Epoch_lag1", "N_Epoch_lag24"]
 
 drop_list = ind_var_list + med_var_list + wear_var_list + ["Code", "Clock_hour", "wake_hour", "Day_of_Week"]
@@ -71,7 +73,7 @@ observed = hours.dropna(subset=drop_list).copy()
 
 # Fit ARX
 arx = smf.ols(f'Q("{dep_var}") ~ Q("{dep_var}_lag1") + Q("{dep_var}_lag24") + C(Code) + C(Clock_hour) + '
-              f'C(wake_hour) + C(Day_of_Week) + {med_var} + {med_var}_lag1 + {med_var}_lag2 + N_Epoch + N_Epoch_lag1 + N_Epoch_lag24',
+              f'C(wake_hour) + C(Day_of_Week) + {med_var}_lag1 + {med_var}_lag2 + N_Epoch + N_Epoch_lag1 + N_Epoch_lag24',
               data=observed).fit(cov_type="cluster", cov_kwds={"groups": observed["Code"]})
 print(arx.summary())
 
@@ -125,12 +127,12 @@ for outcome in levels.columns:
     model = smf.ols(
         f"change_{outcome} ~ {outcome}_lag1 + {outcome}_lag24 "
         f"+ C(Code) + C(Clock_hour) + C(wake_hour) + C(Day_of_Week) "
-        f"+ {med_var} + {med_var}_lag1 + {med_var}_lag2 + N_Epoch + N_Epoch_lag1 + N_Epoch_lag24",
+        f"+ {med_var}_lag1 + {med_var}_lag2 + N_Epoch + N_Epoch_lag1 + N_Epoch_lag24",
         data=pairs
     ).fit(cov_type="cluster", cov_kwds={"groups": pairs["Code"]})
 
     # Test the two post-administration hours jointly.
-    lag1, lag2 = med_var_list[1:]
+    lag1, lag2 = med_var_list[0:]
     joint = model.wald_test(f"{lag1} = 0, {lag2} = 0", scalar=True)
     results.append([f"change_{outcome}", model.params[lag1], model.pvalues[lag1],
                     model.params[lag2], model.pvalues[lag2], float(joint.pvalue)])
